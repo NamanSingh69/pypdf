@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import zlib
 from collections.abc import Callable
+from copy import copy
 from io import BytesIO
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -25,7 +26,7 @@ from pypdf import (
 from pypdf._doc_common import PdfDocCommon
 from pypdf._utils import _TraversalState, get_stream_data
 from pypdf._writer import _NamedDestinationIndex, _RootPagePrefix
-from pypdf.annotations import Link, Text
+from pypdf.annotations import Link, Popup, Text
 from pypdf.constants import FieldDictionaryAttributes
 from pypdf.errors import DeprecationError, LimitReachedError, PageSizeNotDefinedError, PdfReadError, PyPdfError
 from pypdf.generic import (
@@ -5861,6 +5862,178 @@ def test_reset_translation__indirect_object() -> None:
     writer.append(reader)
 
     assert writer.pages[0].raw_get("/Resources") != writer.pages[1].raw_get("/Resources")
+
+
+def _annotated_reader() -> PdfReader:
+    """Three pages, the first one with a comment, its popup and a link to the last page."""
+    source = PdfWriter()
+    for _ in range(3):
+        source.add_blank_page(100, 100)
+    comment = source.add_annotation(0, Text(rect=(10, 10, 20, 20), text="comment"))
+    source.add_annotation(0, Popup(rect=(20, 20, 50, 50), parent=comment))
+    source.add_annotation(0, Link(rect=(50, 50, 60, 60), target_page_index=2))
+    return PdfReader(_write_to_bytes(source))
+
+
+def _check_annotated_page(reader: PdfReader, page_index: int, link_target: int) -> set[int]:
+    page = reader.pages[page_index]
+    references = [cast(IndirectObject, annotation) for annotation in page["/Annots"]]
+    comment, popup, link = (cast(DictionaryObject, reference.get_object()) for reference in references)
+    assert comment["/Contents"] == "comment"
+    assert comment.raw_get("/Popup") == references[1]
+    assert popup.raw_get("/Parent") == references[0]
+    assert reader.get_page_number(link["/Dest"][0].get_object()) == link_target
+    for annotation in (comment, popup, link):
+        assert annotation.raw_get("/P") == page.indirect_reference
+    return {reference.idnum for reference in references}
+
+
+@pytest.mark.parametrize("position", [None, 0])
+def test_merge__repeated_page_keeps_annotations(position) -> None:
+    writer = PdfWriter()
+    writer.merge(position, _annotated_reader(), pages=[0, 1, 0, 2, 0])
+
+    reader = PdfReader(_write_to_bytes(writer))
+    assert [len(page.get("/Annots", [])) for page in reader.pages] == [3, 0, 3, 0, 3]
+    # An annotation belongs to one page only.
+    assert len(set.union(*(_check_annotated_page(reader, index, 3) for index in (0, 2, 4)))) == 9
+
+
+def test_append__repeated_page_of_a_writer() -> None:
+    source = PdfWriter()
+    source.append(_annotated_reader())
+    writer = PdfWriter()
+    writer.append(source, pages=[0, 1, 0, 2])
+
+    reader = PdfReader(_write_to_bytes(writer))
+    assert not _check_annotated_page(reader, 0, 3) & _check_annotated_page(reader, 2, 3)
+
+
+def test_merge__repeated_page_without_annotations() -> None:
+    writer = PdfWriter()
+    writer.append(_annotated_reader(), pages=[0, 0], excluded_fields=["/Annots"])
+    assert all("/Annots" not in page for page in writer.pages)
+
+
+def test_append__same_reader_twice_keeps_links() -> None:
+    source = _annotated_reader()
+    writer = PdfWriter()
+    writer.append(source)
+    writer.append(source)
+
+    reader = PdfReader(_write_to_bytes(writer))
+    first = _check_annotated_page(reader, 0, 2)
+    second = _check_annotated_page(reader, 3, 5)
+    assert not first & second
+
+
+def test_append__same_reader_twice_with_indirect_objects() -> None:
+    """The action of the link and the popup of the comment are only known through these annotations."""
+    source = PdfWriter()
+    for _ in range(2):
+        source.add_blank_page(100, 100)
+    action = source._add_object(
+        DictionaryObject({
+            NameObject("/S"): NameObject("/GoTo"),
+            NameObject("/D"): ArrayObject([source.pages[1].indirect_reference, NameObject("/Fit")]),
+        })
+    )
+    link = source.add_annotation(0, Link(rect=(50, 50, 60, 60), target_page_index=1))
+    del link["/Dest"]
+    link[NameObject("/A")] = action
+    comment = source.add_annotation(0, Text(rect=(10, 10, 20, 20), text="comment"))
+    comment[NameObject("/Popup")] = source._add_object(
+        DictionaryObject({
+            NameObject("/Subtype"): NameObject("/Popup"),
+            NameObject("/Rect"): RectangleObject((20, 20, 50, 50)),
+            NameObject("/Parent"): comment.indirect_reference,
+        })
+    )
+    reader = PdfReader(_write_to_bytes(source))
+    writer = PdfWriter()
+    writer.append(reader)
+    writer.append(reader)
+
+    result = PdfReader(_write_to_bytes(writer))
+    for page_index in (0, 2):
+        link, comment = (annotation.get_object() for annotation in result.pages[page_index]["/Annots"])
+        assert result.get_page_number(link["/A"]["/D"][0].get_object()) == page_index + 1
+        assert comment["/Popup"].raw_get("/Parent") == comment.indirect_reference
+
+
+def test_append__same_reader_twice_with_reply_on_another_page() -> None:
+    source = PdfWriter()
+    for _ in range(2):
+        source.add_blank_page(100, 100)
+    reply = source.add_annotation(0, Text(rect=(10, 10, 20, 20), text="reply"))
+    comment = source.add_annotation(1, Text(rect=(10, 10, 20, 20), text="comment"))
+    reply[NameObject("/IRT")] = comment.indirect_reference
+    reader = PdfReader(_write_to_bytes(source))
+    writer = PdfWriter()
+    writer.append(reader)
+    writer.append(reader)
+
+    for index, page in enumerate(writer.pages):
+        assert page["/Annots"][0].get_object().raw_get("/P") == page.indirect_reference
+        if index % 2 == 0:
+            assert page["/Annots"][0].get_object().raw_get("/IRT") == writer.pages[index + 1]["/Annots"][0]
+
+
+def test_append__page_action_keeps_its_annotation() -> None:
+    """The page itself can refer to its annotations, e.g. to hide one of them when it is opened."""
+    source = PdfWriter()
+    page = source.add_blank_page(100, 100)
+    comment = source.add_annotation(0, Text(rect=(10, 10, 20, 20), text="comment"))
+    action = DictionaryObject({NameObject("/S"): NameObject("/Hide"), NameObject("/T"): comment.indirect_reference})
+    page[NameObject("/AA")] = DictionaryObject({NameObject("/O"): action})
+    reader = PdfReader(_write_to_bytes(source))
+    writer = PdfWriter()
+    writer.append(reader)
+    writer.append(reader)
+
+    for page in writer.pages:
+        assert page["/AA"]["/O"].raw_get("/T") == page["/Annots"][0]
+
+
+def test_append__pages_of_the_writer_itself() -> None:
+    writer = PdfWriter(clone_from=_annotated_reader())
+    writer.append(writer)
+    assert len(writer.pages) == 6
+
+
+def test_append__two_objects_for_the_same_page() -> None:
+    source = _annotated_reader()
+    page = source.pages[0]
+    writer = PdfWriter()
+    writer.append(source, pages=[page, copy(page)])
+
+    for page in writer.pages:
+        assert all(annotation.get_object().raw_get("/P") == page.indirect_reference for annotation in page["/Annots"])
+
+
+def test_append__repeated_page_of_another_reader() -> None:
+    """The page objects can belong to another document, where the same object numbers mean something else."""
+    reader = PdfReader(RESOURCE_ROOT / "crazyones.pdf")
+    other = _annotated_reader()
+    number = cast(IndirectObject, other.pages[0].indirect_reference).idnum
+    writer = PdfWriter()
+    writer.append(reader)
+    translated = writer._id_translated[id(reader)]
+    translated[(number, 0)] = 1
+    writer.append(reader, pages=[other.pages[0], other.pages[0]])
+
+    assert translated[(number, 0)] == 1
+    annotations = [page["/Annots"] for page in writer.pages[-2:]]
+    assert not set(annotations[0]) & set(annotations[1])
+
+
+def test_append__repeated_page_with_form_field() -> None:
+    writer = PdfWriter()
+    writer.append(RESOURCE_ROOT / "form.pdf", pages=[0, 0])
+
+    assert len(writer.root_object["/AcroForm"]["/Fields"]) == 1
+    field = writer.root_object["/AcroForm"]["/Fields"][0]
+    assert [list(page["/Annots"]) for page in writer.pages] == [[field], [field]]
 
 
 def test_append__annotations_maximum_per_page() -> None:

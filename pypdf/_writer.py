@@ -3057,11 +3057,15 @@ class PdfWriter(PdfDocCommon):
             )
 
         srcpages: dict[tuple[int, int], PageObject] = {}
-        for page in pages:
-            if isinstance(page, PageObject):
-                pg = page
-            else:
-                pg = reader.pages[page]
+        # A page can be listed several times: ``srcpages`` only knows its last copy.
+        added_pages: list[PageObject] = []
+        original_pages = [page if isinstance(page, PageObject) else reader.pages[page] for page in pages]
+        if "/Annots" not in excluded_fields:
+            # A page, or an annotation of another page, can refer to an annotation: this has to be done for all pages
+            # before the first one is cloned.
+            for pg in original_pages:
+                self._forget_cloned_annotations(pg)
+        for pg in original_pages:
             assert pg.indirect_reference is not None
             source_key = (
                 pg.indirect_reference.idnum,
@@ -3079,6 +3083,7 @@ class PdfWriter(PdfDocCommon):
                 )
                 position += 1
             srcpages[source_key].original_page = pg
+            added_pages.append(srcpages[source_key])
 
         reader._named_destinations = (
             reader.named_destinations
@@ -3121,19 +3126,7 @@ class PdfWriter(PdfDocCommon):
             )  # TODO: use before parameter
 
         if "/Annots" not in excluded_fields:
-            parent_fields: dict[tuple[int, int], DictionaryObject] = {}
-            for pag in srcpages.values():
-                lst = self._insert_filtered_annotations(
-                    annots=pag.original_page.get("/Annots", []),
-                    page=pag,
-                    pages=srcpages,
-                    reader=reader,
-                    parent_fields=parent_fields,
-                )
-                if len(lst) > 0:
-                    pag[NameObject("/Annots")] = lst
-                self.clean_page(pag)
-            self._set_cloned_kids(parent_fields, reader)
+            self._merge__process_annotations(added_pages=added_pages, srcpages=srcpages, reader=reader)
 
         acro_form = _ro.get("/AcroForm")
         if acro_form is not None:
@@ -3181,6 +3174,35 @@ class PdfWriter(PdfDocCommon):
 
         if "/B" not in excluded_fields:
             self.add_filtered_articles("", srcpages, reader)
+
+    def _merge__process_annotations(
+        self,
+        added_pages: list[PageObject],
+        srcpages: dict[tuple[int, int], PageObject],
+        reader: PdfReader,
+    ) -> None:
+        parent_fields: dict[tuple[int, int], DictionaryObject] = {}
+        # Annotations refer to their page: translate the original pages to their first copy, and later to the next ones.
+        for pag in reversed(added_pages):
+            self._translate_page(pag)
+        done: set[IndirectObject] = set()
+        for pag in added_pages:
+            original_reference = cast(IndirectObject, pag.original_page.indirect_reference)
+            if original_reference in done:
+                self._forget_cloned_annotations(pag.original_page)
+                self._translate_page(pag)
+            done.add(original_reference)
+            lst = self._insert_filtered_annotations(
+                annots=pag.original_page.get("/Annots", []),
+                page=pag,
+                pages=srcpages,
+                reader=reader,
+                parent_fields=parent_fields,
+            )
+            if len(lst) > 0:
+                pag[NameObject("/Annots")] = lst
+            self.clean_page(pag)
+        self._set_cloned_kids(parent_fields, reader)
 
     def _merge__process_named_dests(
         self,
@@ -3387,6 +3409,38 @@ class PdfWriter(PdfDocCommon):
             raise
         except Exception:
             return None
+
+    def _translate_page(self, page: PageObject) -> None:
+        """Let the objects which are cloned from now on refer to this copy of the original page."""
+        original_reference = cast(IndirectObject, page.original_page.indirect_reference)
+        translated = self._id_translated.get(id(original_reference.pdf))
+        if translated is not None:
+            translated[(original_reference.idnum, original_reference.generation)] = cast(
+                IndirectObject, page.indirect_reference
+            ).idnum
+
+    def _forget_cloned_annotations(self, original_page: PageObject) -> None:
+        """
+        Let the annotations of a page be cloned once more, for another copy of this page.
+
+        An annotation must not be shared between pages. Form fields are kept, as they would be duplicated in the form.
+        """
+        original_reference = original_page.indirect_reference
+        translated = None if original_reference is None else self._id_translated.get(id(original_reference.pdf))
+        annots = original_page.get("/Annots", NullObject()).get_object()
+        if translated is None or not isinstance(annots, ArrayObject):
+            return
+        for annotation in annots:
+            annotation_object = annotation.get_object()
+            if (
+                not isinstance(annotation_object, DictionaryObject)
+                or annotation_object.get("/Subtype") == "/Widget"
+                or "/FT" in annotation_object
+            ):
+                continue
+            for reference in (annotation, *(dict.get(annotation_object, key) for key in ("/A", "/Popup"))):
+                if isinstance(reference, IndirectObject):
+                    translated.pop((reference.idnum, reference.generation), None)
 
     def _insert_filtered_annotations(
         self,
